@@ -62,7 +62,7 @@ find "$files_dir" -type f -name '*.gz' -print \
 file_count=$(find "$files_dir" -type f | wc -l)
 trigger_value=$(( file_count / 2 ))
 
-# Count each token once per file, sorting only majority tokens for varMy.
+# Count each token once per file, sorting only infrequent tokens for varMy.
 # Keep tr byte semantics. A dot cannot occur in a token, so it marks a
 # file boundary even after an empty file or an unterminated last word.
 find "$files_dir" -type f -print \
@@ -74,8 +74,9 @@ find "$files_dir" -type f -print \
   $0 == "." { id++; next }
   length && last[$0] != id {
     last[$0] = id
-    if (++count[$0] == limit + 1) print $0
+    count[$0]++
   }
+  END { for (word in count) if (count[word] <= limit) print word }
 ' | sort -u >"$stat_words_vars"
 
 cp -a "$files_dir/." "$cache_dir/"
@@ -118,8 +119,8 @@ else
   done
 fi
 
-# Track per-file membership and first appearance in the original find order.
-find "$cache_dir" -type f -print >"$work_root/paths"
+# Track per-file membership and first appearance in sorted file order.
+find "$cache_dir" -type f -print | sort >"$work_root/paths"
 awk -v limit="$trigger_value" '
   {
     path = $0
