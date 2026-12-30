@@ -2,7 +2,7 @@
 # diff "<directory>"
 # APA 20180712
 # ynotopec at gmail.com
-
+#
 set -eu
 
 usage() {
@@ -27,7 +27,7 @@ if [ ! -d "$input_dir" ]; then
   exit 1
 fi
 
-work_root=$(mktemp -d -t dirDiff.XXXXXX)
+work_root=$(mktemp -d "${TMPDIR:-/tmp}/dirDiff.XXXXXX")
 cleanup() {
   rm -rf "$work_root"
 }
@@ -37,7 +37,6 @@ files_dir="$work_root/files"
 cache_dir="$work_root/files.cache"
 diff_dir="$work_root/diff"
 comm_file="$work_root/comm"
-stat_words="$work_root/statWords"
 stat_words_vars="$work_root/statWords.vars"
 tmp_file="$work_root/tmp"
 
@@ -60,53 +59,94 @@ find "$files_dir" -type f -name '*.gz' -print \
       gunzip -f "$gz_file"
     done
 
-# Build the list of unique tokens per file.
-find "$files_dir" -type f -print \
-  | while IFS= read -r file_name; do
-      tr -c '[:alnum:]_' '[\n*]' <"$file_name" \
-        | grep -v '^\s*$' \
-        | sort -u
-    done >"$stat_words"
-
-file_count=$(find "$files_dir" -type f | wc -l | tr -d '[:space:]')
+file_count=$(find "$files_dir" -type f | wc -l)
 trigger_value=$(( file_count / 2 ))
 
-# Identify tokens that appear in more than half of the files and mask them so
-# the diffs focus on the outliers rather than the shared structure.
-awk -v limit="$trigger_value" '{ count[$0]++ } END { for (word in count) if (count[word] > limit) print word }' \
-  "$stat_words" | sort -u >"$stat_words_vars"
+# Count each token once per file, sorting only infrequent tokens for varMy.
+# Keep tr byte semantics. A dot cannot occur in a token, so it marks a
+# file boundary even after an empty file or an unterminated last word.
+find "$files_dir" -type f -print \
+  | while IFS= read -r file_name; do
+      tr -c '[:alnum:]_' '\n' <"$file_name"
+      printf '\n.\n'
+    done | awk -v limit="$trigger_value" '
+  BEGIN { id = 1 }
+  $0 == "." { id++; next }
+  length && last[$0] != id {
+    last[$0] = id
+    count[$0]++
+  }
+  END { for (word in count) if (count[word] <= limit) print word }
+' | sort -u >"$stat_words_vars"
 
-# Copy the files so we can mask the less frequent tokens.
 cp -a "$files_dir/." "$cache_dir/"
-
-if [ -s "$stat_words_vars" ]; then
+# One word already takes just one sed pass. Keep the original loop also
+# when awk lacks GNU split/RT support or iconv is unavailable.
+if [ "$(wc -l <"$stat_words_vars")" -le 1 ] ||
+   ! awk 'BEGIN { exit !("version" in PROCINFO) }' 2>/dev/null ||
+   ! command -v iconv >/dev/null 2>&1; then
   while IFS= read -r token; do
-    sed -i "s#\\b${token}\\b#\\$""{varMy}#g" "$cache_dir"/*
+    sed -i "s#\b${token}\b#\$""{varMy}#g" "$cache_dir"/*
   done <"$stat_words_vars"
+else
+  for cache_file in "$cache_dir"/*; do
+    if ! iconv -f UTF-8 -t UTF-8 "$cache_file" >/dev/null 2>&1; then
+      while IFS= read -r token; do
+        sed -i "s#\b${token}\b#\$""{varMy}#g" "$cache_file"
+      done <"$stat_words_vars"
+      continue
+    fi
+    awk '
+      NR == FNR {
+        # Only placeholders inserted BEFORE the varMy pass get masked twice.
+        rank[$0] = FNR
+        if ($0 == "varMy") pivot = FNR
+        next
+      }
+      {
+        n = split($0, words, /[^[:alnum:]_]+/, sep)
+        for (i = 1; i <= n; i++) {
+          w = words[i]
+          if (w in rank)
+            w = (rank[w] < pivot ? "${${varMy}}" : "${varMy}")
+          printf "%s%s", w, sep[i]
+        }
+        printf "%s", RT
+      }
+    ' "$stat_words_vars" "$cache_file" >"$work_root/mask.tmp"
+    # Replace the private copy even when cp -p preserved a read-only mode.
+    mv -f "$work_root/mask.tmp" "$cache_file"
+  done
 fi
 
-# Collect the common lines across all files.
-find "$cache_dir" -type f -print \
-  | while IFS= read -r file_name; do
-      awk '!seen[$0]++' "$file_name"
-    done >"$comm_file"
-
-awk -v limit="$trigger_value" 'NR == FNR { count[$0]++; next } count[$0] > limit' \
-  "$comm_file" "$comm_file" | awk '!seen[$0]++' >"${comm_file}.filtered"
-mv "${comm_file}.filtered" "$comm_file"
+# Track per-file membership and first appearance in sorted file order.
+find "$cache_dir" -type f -print | sort >"$work_root/paths"
+awk -v limit="$trigger_value" '
+  {
+    path = $0
+    while ((status = (getline line < path)) > 0) {
+      if (last[line] == NR) continue
+      last[line] = NR
+      if (++count[line] == 1) ordered[++size] = line
+    }
+    if (status < 0) exit 1
+    close(path)
+  }
+  END {
+    for (i = 1; i <= size; i++)
+      if (count[ordered[i]] > limit) print ordered[i]
+  }
+' "$work_root/paths" >"$comm_file"
 
 # Build a diff for each file, highlighting only the unique lines.
-find "$cache_dir" -type f -print \
-  | while IFS= read -r file_name; do
-      {
-        printf '== %s ==\n' "$(basename "$file_name")"
-        cat "$file_name"
-        printf '=== missing ===\n'
-        cat "$comm_file"
-      } >"$tmp_file"
+while IFS= read -r file_name; do
+  {
+    printf '== %s ==\n' "$(basename "$file_name")"
+    cat "$file_name"
+    printf '=== missing ===\n'
+    cat "$comm_file"
+  } >"$tmp_file"
 
-      awk 'NR == FNR { count[$0]++; next } count[$0] == 1' "$tmp_file" "$tmp_file" \
-        | tee "$diff_dir/$(basename "$file_name")"
-    done
-
-# The diff files are available in "$diff_dir" when the script exits.
+  awk 'NR == FNR { count[$0]++; next } count[$0] == 1' "$tmp_file" "$tmp_file" \
+    | tee "$diff_dir/$(basename "$file_name")"
+done <"$work_root/paths"
