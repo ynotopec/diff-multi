@@ -1,41 +1,54 @@
 # diff-multi
 
-`./dirDiff.sh <directory>` compares top-level files and prints a report to
-standard output. Gzip files are decompressed in a temporary workspace; the
-originals are not edited. Redirect stdout to save the report.
+Compare top-level text files, including `.gz` files, without editing the originals.
+Runs with a shell, GNU file utilities, gzip and awk (tested with gawk and mawk).
 
-## Two different thresholds
+```sh
+./dirDiff.sh configs/            # raw lines, no word masking
+./dirDiff.sh -v configs/         # context variables
+./dirDiff.sh --mapping configs/  # implies -v; append original values as TSV
+```
 
-* **Tokens:** mask a word with `${varMy}` if it occurs in **at most half**
-  of the files, following the [historical Multidiff rule](https://infocepo.com/wiki/Multidiff)
-  (the commented token filter in revision 1422). Each file counts once,
-  regardless of repetitions. With four files, words in one or two files are
-  masked; words in three or four stay visible. A single file masks nothing.
-* **Lines:** after masking, a line is common if it occurs in **more than half**
-  of the files. Each report keeps records occurring exactly once in the
-  concatenation of the file, headers and common lines. `=== missing ===`
-  introduces the common lines absent from that file.
+The default is now raw comparison. There is no single-placeholder mode.
+Both modes print differences to stdout. Lines found in **more than half**
+of the files are common. The report lists each non-common line occurring
+exactly once in the current file, then the common lines missing from it.
 
-This changes the previous GitHub token rule (`> 50%`). Files are reported in
-locale sort order. GNU awk and iconv enable faster masking; the fallback uses
-GNU sed. No compilation required.
+## Context variables
+
+With `-v`, a word appearing in **at most half** of the files is variable,
+regardless of repetitions within a file. An empty file counts toward the
+threshold. With only one file no words are masked.
+
+An ID denotes a slot in a whole-line template, not a value. Fixed words,
+spacing, punctuation and the number of slots define the template. IDs are
+assigned in encounter order across sorted filenames, starting at 1 for each
+run. Changing the input set can change the templates and IDs. Adjacent
+fields get separate IDs, even if they contain the same value. Internal dots
+and hyphens keep IPv4 addresses and hostnames together. This is a lexical
+heuristic, not a parser for quoted fields or a secret scrubber.
+
+For example, `server paris ip 10.0.0.1 port 8080` in file `a` and
+`server london ip 10.0.0.3 port 443` in `b` both become:
+
+```text
+server ${var1} ip ${var2} port ${var3}
+```
+
+This common line is omitted from both difference lists. `--mapping` also
+prints these values, with distinct values per cell in encounter order:
+
+| Variable | a | b |
+|---|---|---|
+| `${var1}` | paris | london |
+| `${var2}` | 10.0.0.1 | 10.0.0.3 |
+| `${var3}` | 8080 | 443 |
+
+**Privacy:** the mapping contains original values. Do not share it if the
+inputs contain secrets. Raw comparison also shows original differences.
 
 ## Tests
 
 ```sh
-sh tests/threshold.sh
-sh tests/readonly.sh
-sh tests/compare.sh
-```
-
-## Diagram
-
-```mermaid
-flowchart TD
-    A[Validate input] --> B[Copy and decompress files]
-    B --> C[Count files per word]
-    C --> D[Mask words in at most half the files]
-    D --> E[Identify lines in more than half the files]
-    E --> F[Print differences and missing lines]
-    F --> G[Clean up temporary files]
+for test in tests/*.sh; do sh "$test" || exit 1; done
 ```

@@ -9,7 +9,7 @@ cp "$root/original" "$root/input/a"
 printf 'gamma delta\n' > "$root/input/b"
 chmod 444 "$root/input/a"
 printf '== a ==\n=== missing ===\n== b ==\n=== missing ===\n' > "$root/expected"
-sh "$script" "$root/input" > "$root/result"
+sh "$script" -v "$root/input" > "$root/result"
 cmp "$root/expected" "$root/result"
 cmp "$root/original" "$root/input/a"
 test "$(stat -c %a "$root/input/a")" = 444

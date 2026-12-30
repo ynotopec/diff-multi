@@ -1,32 +1,42 @@
 #!/bin/sh
-# Run from the repository root.
 set -eu
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
-# Reuse the pre-optimization implementation with only the threshold and
-# traversal order adapted. An external reference may also be provided.
-ref=${1:-$root/reference.sh}
-if [ "$#" -eq 0 ]; then
-  git show 75d1d66:dirDiff.sh >"$root/base"
-  sed 's/count\[word\] > limit/count[word] <= limit/; /find "\$cache_dir" -type f -print /s/-print /-print | sort /' "$root/base" >"$ref"
-fi
-check() {
-  sh "$ref" "$1" >"$root/before"
-  sh ./dirDiff.sh "$1" >"$root/after"
-  cmp "$root/before" "$root/after"
-  printf 'PASS %s\n' "${1##*/}"
-}
-mkdir "$root/order" "$root/long" "$root/mixed"
-for name in a b c; do
-  printf 'abc varMy zzz 1 01 1e0\n%s: abc...zzz!\n' "$name" >"$root/order/$name"
-done
-printf 'abc varMy zzz 1 01 1e0\n' >>"$root/order/a"
-touch "$root/order/d" "$root/order/e" "$root/order/f"
-check "$root/order"
-awk 'BEGIN { for (i=0;i<32000;i++) printf "abc,xyz;" }' >"$root/long/a"
-touch "$root/long/b"
-check "$root/long"
-printf 'foo foo foo\r\n\nfooé\nfoo\000bar\n' >"$root/mixed/a b"
-printf 'foo\r\nbar\nfoo' >"$root/mixed/b"
-printf 'foo\377bar\n' >"$root/mixed/c"
-check "$root/mixed"
+mkdir "$root/in"
+cat >"$root/in/a" <<'END'
+server paris ip 10.0.0.1 port 8080
+server lyon ip 10.0.0.2 port 9090
+user alice alice enabled
+  host=web-01!
+END
+cat >"$root/in/b" <<'END'
+server london ip 10.0.0.3 port 443
+server berlin ip 10.0.0.4 port 8443
+user bob guest enabled
+  host=web-02!
+END
+# Raw mode exposes the original values and performs no substitutions.
+for name in a b; do
+  printf '== %s ==\n' "$name"
+  cat "$root/in/$name"
+  printf '=== missing ===\n'
+done >"$root/raw"
+./dirDiff.sh "$root/in" >"$root/out"
+cmp "$root/raw" "$root/out"
+printf '== a ==\n=== missing ===\n== b ==\n=== missing ===\n' >"$root/expected"
+./dirDiff.sh -v "$root/in" >"$root/out"
+cmp "$root/expected" "$root/out"
+cat >>"$root/expected" <<'END'
+=== mapping ===
+Variable	a	b
+${var1}	paris, lyon	london, berlin
+${var2}	10.0.0.1, 10.0.0.2	10.0.0.3, 10.0.0.4
+${var3}	8080, 9090	443, 8443
+${var4}	alice	bob
+${var5}	alice	guest
+${var6}	web-01	web-02
+END
+./dirDiff.sh --mapping "$root/in" >"$root/out"
+cmp "$root/expected" "$root/out"
+if ./dirDiff.sh -m "$root/in" 2>/dev/null; then exit 1; fi
+printf 'PASS raw, adjacent slots, IPv4, hostnames, mapping and unsupported option\n'

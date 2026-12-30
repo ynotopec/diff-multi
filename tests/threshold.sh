@@ -10,10 +10,10 @@ printf 'host.\ncommon\n' >"$root/input/c"
 : >"$root/input/d"
 cat >"$root/expected" <<'END'
 == a ==
-host ${varMy} ${varMy} ${varMy}!
+host ${var1} ${var2} ${var3}!
 === missing ===
 == b ==
-host ${varMy}?
+host ${var4}?
 === missing ===
 == c ==
 host.
@@ -22,6 +22,6 @@ host.
 === missing ===
 common
 END
-sh "${1:-./dirDiff.sh}" "$root/input" >"$root/result"
+sh "${1:-./dirDiff.sh}" -v "$root/input" >"$root/result"
 cmp "$root/expected" "$root/result"
 printf 'PASS rare, exact half, majority, repeated tokens and missing common line\n'
