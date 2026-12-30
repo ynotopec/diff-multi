@@ -6,147 +6,148 @@
 set -eu
 
 usage() {
-  cat <<'USAGE' >&2
-Usage: dirDiff.sh <directory>
-
-Generate simplified diffs for every file contained in <directory>.
-The script extracts shared lines across files and highlights only the
-lines that are unique to each file.
-USAGE
+  printf '%s\n' 'Usage: dirDiff.sh [-v] [--mapping] [--] <directory>' \
+    '  Default: compare unmasked lines.' \
+    '  -v          Mask infrequent fields by template and position.' \
+    '  --mapping   Also show original values by file (implies -v).'
 }
 
-if [ "$#" -ne 1 ]; then
-  usage
+variables=0
+mapping=0
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -v) variables=1 ;;
+    --mapping) variables=1; mapping=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) usage >&2; exit 1 ;;
+    *) break ;;
+  esac
+  shift
+done
+[ "$#" -eq 1 ] && [ -d "$1" ] || { usage >&2; exit 1; }
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirDiff.XXXXXX")
+trap 'rm -rf "$root"' EXIT HUP INT TERM
+mkdir "$root/files" "$root/cache"
+find "$1" -maxdepth 1 -type f -exec cp -p -t "$root/files" -- {} +
+cd "$root"
+find files -type f -name '*.gz' -exec gunzip -f {} +
+if [ -n "$(find files -type f -name '*
+*' -print -quit)" ]; then
+  printf 'Newlines in filenames are not supported.\n' >&2
   exit 1
 fi
+find files -type f -printf '%f\n' | sort >paths
+[ -s paths ] || { printf 'No files to compare.\n' >&2; exit 1; }
 
-input_dir=$1
-if [ ! -d "$input_dir" ]; then
-  printf 'Error: "%s" is not a directory.\n' "$input_dir" >&2
-  usage
-  exit 1
-fi
-
-work_root=$(mktemp -d "${TMPDIR:-/tmp}/dirDiff.XXXXXX")
-cleanup() {
-  rm -rf "$work_root"
-}
-trap cleanup EXIT HUP INT TERM
-
-files_dir="$work_root/files"
-cache_dir="$work_root/files.cache"
-diff_dir="$work_root/diff"
-comm_file="$work_root/comm"
-stat_words_vars="$work_root/statWords.vars"
-tmp_file="$work_root/tmp"
-
-mkdir -p "$files_dir" "$cache_dir" "$diff_dir"
-
-# Copy files into the working directory.
-find "$input_dir" -mindepth 1 -maxdepth 1 -type f -print \
-  | while IFS= read -r file_name; do
-      cp -p "$file_name" "$files_dir/"
-    done
-
-if ! find "$files_dir" -mindepth 1 -maxdepth 1 -type f | read -r _; then
-  printf 'Error: "%s" does not contain any files to diff.\n' "$input_dir" >&2
-  exit 1
-fi
-
-# Decompress gzip archives so they can be diffed like regular files.
-find "$files_dir" -type f -name '*.gz' -print \
-  | while IFS= read -r gz_file; do
-      gunzip -f "$gz_file"
-    done
-
-file_count=$(find "$files_dir" -type f | wc -l)
-trigger_value=$(( file_count / 2 ))
-
-# Count each token once per file, sorting only infrequent tokens for varMy.
-# Keep tr byte semantics. A dot cannot occur in a token, so it marks a
-# file boundary even after an empty file or an unterminated last word.
-find "$files_dir" -type f -print \
-  | while IFS= read -r file_name; do
-      tr -c '[:alnum:]_' '\n' <"$file_name"
-      printf '\n.\n'
-    done | awk -v limit="$trigger_value" '
-  BEGIN { id = 1 }
-  $0 == "." { id++; next }
-  length && last[$0] != id {
-    last[$0] = id
-    count[$0]++
-  }
-  END { for (word in count) if (count[word] <= limit) print word }
-' | sort -u >"$stat_words_vars"
-
-cp -a "$files_dir/." "$cache_dir/"
-# One word already takes just one sed pass. Keep the original loop also
-# when awk lacks GNU split/RT support or iconv is unavailable.
-if [ "$(wc -l <"$stat_words_vars")" -le 1 ] ||
-   ! awk 'BEGIN { exit !("version" in PROCINFO) }' 2>/dev/null ||
-   ! command -v iconv >/dev/null 2>&1; then
-  while IFS= read -r token; do
-    sed -i "s#\b${token}\b#\$""{varMy}#g" "$cache_dir"/*
-  done <"$stat_words_vars"
-else
-  for cache_file in "$cache_dir"/*; do
-    if ! iconv -f UTF-8 -t UTF-8 "$cache_file" >/dev/null 2>&1; then
-      while IFS= read -r token; do
-        sed -i "s#\b${token}\b#\$""{varMy}#g" "$cache_file"
-      done <"$stat_words_vars"
-      continue
-    fi
-    awk '
-      NR == FNR {
-        # Only placeholders inserted BEFORE the varMy pass get masked twice.
-        rank[$0] = FNR
-        if ($0 == "varMy") pivot = FNR
-        next
-      }
-      {
-        n = split($0, words, /[^[:alnum:]_]+/, sep)
-        for (i = 1; i <= n; i++) {
-          w = words[i]
-          if (w in rank)
-            w = (rank[w] < pivot ? "${${varMy}}" : "${varMy}")
-          printf "%s%s", w, sep[i]
-        }
-        printf "%s", RT
-      }
-    ' "$stat_words_vars" "$cache_file" >"$work_root/mask.tmp"
-    # Replace the private copy even when cp -p preserved a read-only mode.
-    mv -f "$work_root/mask.tmp" "$cache_file"
-  done
-fi
-
-# Track per-file membership and first appearance in sorted file order.
-find "$cache_dir" -type f -print | sort >"$work_root/paths"
-awk -v limit="$trigger_value" '
-  {
-    path = $0
-    while ((status = (getline line < path)) > 0) {
-      if (last[line] == NR) continue
-      last[line] = NR
-      if (++count[line] == 1) ordered[++size] = line
+awk -v variables="$variables" -v mapping="$mapping" '
+# Keep internal dots and hyphens, but return edge punctuation to separators.
+function tokenize(line, w, sep,    n,i,j,part) {
+  n = split(line, w, /[^[:alnum:]_.-]+/)
+  split(line, part, /[[:alnum:]_.-]+/)
+  j = (w[1] == "" ? 0 : 1)
+  sep[0] = ""
+  for (i = 1; i <= n; i++) {
+    sep[i] = part[i+j]
+    if (match(w[i], /^[.-]+/)) {
+      sep[i-1] = sep[i-1] substr(w[i], 1, RLENGTH)
+      w[i] = substr(w[i], RLENGTH+1)
     }
-    if (status < 0) exit 1
-    close(path)
+    if (match(w[i], /[.-]+$/)) {
+      sep[i] = substr(w[i], RSTART) sep[i]
+      w[i] = substr(w[i], 1, RSTART-1)
+    }
   }
-  END {
-    for (i = 1; i <= size; i++)
-      if (count[ordered[i]] > limit) print ordered[i]
+  return n
+}
+function countWords(line, file,    n,i,w,s) {
+  n = tokenize(line, w, s)
+  for (i = 1; i <= n; i++) {
+    if (!length(w[i]) || seen[w[i]] == file) continue
+    seen[w[i]] = file
+    freq[w[i]]++
   }
-' "$work_root/paths" >"$comm_file"
+}
 
-# Build a diff for each file, highlighting only the unique lines.
-while IFS= read -r file_name; do
-  {
-    printf '== %s ==\n' "$(basename "$file_name")"
-    cat "$file_name"
-    printf '=== missing ===\n'
-    cat "$comm_file"
-  } >"$tmp_file"
+# Split words and separators separately so plain awk can keep punctuation.
+# Allocate a contiguous range of IDs per template, not per distinct value.
+function normalize(line, file, dest,    n,i,w,s,key,slots,id) {
+  n = tokenize(line, w, s)
+  key = s[0]
+  for (i = 1; i <= n; i++) {
+    if (w[i] in freq && freq[w[i]] <= limit) {
+      key = key "\034"
+      slots++
+    } else key = key w[i]
+    key = key s[i]
+  }
+  if (!slots) { print line > dest; return }
+  if (!(key in first)) {
+    first[key] = total + 1
+    total += slots
+  }
+  printf "%s", s[0] > dest
+  id = first[key]
+  for (i = 1; i <= n; i++) {
+    if (w[i] in freq && freq[w[i]] <= limit) {
+      if (mapping && !recorded[id,file,w[i]]++) {
+        if (values[id,file] != "") values[id,file] = values[id,file] ", "
+        values[id,file] = values[id,file] w[i]
+      }
+      w[i] = "${var" id++ "}"
+    }
+    printf "%s%s", w[i], s[i] > dest
+  }
+  print "" > dest
+}
 
-  awk 'NR == FNR { count[$0]++; next } count[$0] == 1' "$tmp_file" "$tmp_file" \
-    | tee "$diff_dir/$(basename "$file_name")"
-done <"$work_root/paths"
+{ names[NR] = $0 }
+END {
+  limit = int(NR / 2)
+  # Optional word census and normalization, then line census and report.
+  for (pass = (variables ? 1 : 3); pass <= 4; pass++) {
+    for (f = 1; f <= NR; f++) {
+      src = "files/" names[f]
+      dest = "cache/" names[f]
+      if (pass >= 3 && variables) src = dest
+      if (pass == 2) printf "" > dest
+      if (pass == 4) { delete hits; rows = 0 }
+      while ((status = (getline line < src)) > 0) {
+        if (pass == 1) countWords(line, f)
+        else if (pass == 2) normalize(line, f, dest)
+        else if (pass == 3 && last[line] != f) {
+          last[line] = f
+          if (++count[line] == 1) ordered[++size] = line
+        } else if (pass == 4) {
+          if (++hits[line] == 1) localLine[++rows] = line
+        }
+      }
+      if (status < 0) exit 1
+      close(src)
+      if (pass == 2) close(dest)
+      if (pass == 4) {
+        print "== " names[f] " =="
+        for (i = 1; i <= rows; i++) {
+          line = localLine[i]
+          if (hits[line] == 1 && count[line] <= limit) print line
+        }
+        print "=== missing ==="
+        for (i = 1; i <= common; i++)
+          if (!(shared[i] in hits)) print shared[i]
+      }
+    }
+    if (pass == 3)
+      for (i = 1; i <= size; i++)
+        if (count[ordered[i]] > limit) shared[++common] = ordered[i]
+  }
+  if (mapping) {
+    print "=== mapping ==="
+    printf "Variable"
+    for (f = 1; f <= NR; f++) printf "\t%s", names[f]
+    for (i = 1; i <= total; i++) {
+      printf "\n${var%d}", i
+      for (f = 1; f <= NR; f++) printf "\t%s", ((i,f) in values ? values[i,f] : "")
+    }
+    print ""
+  }
+}' paths
